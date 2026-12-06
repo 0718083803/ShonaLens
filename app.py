@@ -50,6 +50,11 @@ REVIEW_CATEGORIES = (
     "Spelling or diacritics",
     "Word order",
     "Register or naturalness",
+    "Semantic error",
+    "Contextual error",
+    "Idiomatic-expression error",
+    "Cultural-context error",
+    "Unnecessary addition",
     "Other",
     "No issue noticed",
 )
@@ -61,6 +66,11 @@ HUMAN_EVALUATION_CRITERIA = {
     "naturalness": "Naturalness",
 }
 HUMAN_OVERALL_RATING_KEY = "overall_quality"
+HUMAN_OPTIONAL_EVALUATION_CRITERIA = {
+    "grammatical_correctness": "Grammatical correctness",
+    "cultural_appropriateness": "Cultural appropriateness",
+    "idiomatic_expression_handling": "Idiomatic expression handling",
+}
 HUMAN_REQUIRED_RATING_FIELDS = (
     *HUMAN_EVALUATION_CRITERIA,
     HUMAN_OVERALL_RATING_KEY,
@@ -314,6 +324,53 @@ def validate_english_input(text: str) -> str:
     return normalized
 
 
+def percentile(values: list[float], percent: float) -> float:
+    """Return a linearly interpolated percentile for an ordered numeric sample."""
+    if not values:
+        raise ValueError("Cannot calculate a percentile from no values")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    position = (len(ordered) - 1) * percent / 100.0
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(ordered[lower])
+    fraction = position - lower
+    return float(ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction)
+
+
+def bootstrap_mean_confidence_interval(
+    values: list[float],
+    *,
+    confidence: float = 0.95,
+    resamples: int = 5000,
+    seed: int = 2026,
+) -> tuple[float, float]:
+    """Compute a reproducible percentile bootstrap confidence interval."""
+    if not values:
+        raise ValueError("Cannot bootstrap an empty sample")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be between 0 and 1")
+    if resamples < 100:
+        raise ValueError("resamples must be at least 100")
+    clean = [float(value) for value in values if math.isfinite(float(value))]
+    if not clean:
+        raise ValueError("Bootstrap sample contains no finite values")
+    import random
+
+    random_source = random.Random(seed)
+    means: list[float] = []
+    for _ in range(resamples):
+        sample = [
+            clean[random_source.randrange(len(clean))]
+            for _ in range(len(clean))
+        ]
+        means.append(sum(sample) / len(sample))
+    tail = (1.0 - confidence) * 50.0
+    return percentile(means, tail), percentile(means, 100.0 - tail)
+
+
 class NLLBTranslator:
     """Thin generation wrapper; model/tokenizer are loaded once by the app."""
 
@@ -450,6 +507,24 @@ def translate_callback(
         return "", f"Translation error: {error}"
 
 
+def translate_comparison_callback(
+    text: str,
+    paths: ProjectPaths | None = None,
+    translator: Any | None = None,
+) -> tuple[str, str, str]:
+    """Translate one source into both NLLB targets for a direct side-by-side comparison."""
+    try:
+        normalized = validate_english_input(text)
+        paths = paths or ProjectPaths.from_environment()
+        active_translator = translator or get_translator(paths.phase3_manifest)
+        shona = active_translator.translate(normalized, "Shona")
+        french = active_translator.translate(normalized, "French")
+        status = f"Generated both outputs with {MODEL_NAME}."
+        return shona, french, status
+    except (ValueError, FileNotFoundError, RuntimeError, OSError, ImportError) as error:
+        return "", "", f"Translation error: {error}"
+
+
 def load_reviews(review_file: Path) -> list[dict[str, Any]]:
     review_file = Path(review_file)
     if not review_file.exists():
@@ -476,6 +551,7 @@ def save_review(
     ratings: dict[str, Any],
     categories: list[str] | None,
     comments: str,
+    uncertain_judgments: bool | list[str] | None = None,
 ) -> None:
     required_ratings = HUMAN_REQUIRED_RATING_FIELDS
     if not sentence_id:
@@ -490,6 +566,18 @@ def save_review(
         if numeric_value not in range(1, 6):
             raise ValueError(f"Rating for {name.replace('_', ' ')} must be between 1 and 5.")
         normalized_ratings[name] = numeric_value
+    for name in HUMAN_OPTIONAL_EVALUATION_CRITERIA:
+        if name not in ratings or ratings[name] is None:
+            continue
+        try:
+            numeric_value = int(ratings[name])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Optional rating for {name.replace('_', ' ')} is invalid.") from error
+        if numeric_value not in range(1, 6):
+            raise ValueError(
+                f"Optional rating for {name.replace('_', ' ')} must be between 1 and 5."
+            )
+        normalized_ratings[name] = numeric_value
     categories = categories or []
     unknown_categories = set(categories) - set(REVIEW_CATEGORIES)
     if unknown_categories:
@@ -502,10 +590,31 @@ def save_review(
         "ratings": normalized_ratings,
         "error_categories": categories,
         "comments": comments.strip(),
+        "uncertain_judgments": uncertain_judgments,
     }
     review_file = Path(review_file)
     review_file.parent.mkdir(parents=True, exist_ok=True)
     with _review_write_lock:
+        if review_file.exists():
+            for existing_line in review_file.read_text(encoding="utf-8").splitlines():
+                if not existing_line.strip():
+                    continue
+                try:
+                    existing = json.loads(existing_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(existing, dict):
+                    continue
+                if (
+                    str(existing.get("id", "")) == str(sentence_id)
+                    and existing.get("reviewer") == record["reviewer"]
+                    and existing.get("ratings") == record["ratings"]
+                    and existing.get("error_categories") == record["error_categories"]
+                    and str(existing.get("comments", "")) == record["comments"]
+                ):
+                    raise ValueError(
+                        "This appears to duplicate a recent review. The existing record was not changed."
+                    )
         with review_file.open("a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
             file.flush()
@@ -1244,6 +1353,21 @@ def evaluation_dashboard(paths: ProjectPaths | None = None) -> tuple[str, Any]:
     config_text = ", ".join(
         f"{key}={value}" for key, value in metric_config.items()
     )
+    sentence_scores = result["sentence_chrf_by_id"]
+    shona_sentence_scores = [
+        float(pair["eng_Latn_to_sna_Latn"])
+        for pair in sentence_scores.values()
+    ]
+    french_sentence_scores = [
+        float(pair["eng_Latn_to_fra_Latn"])
+        for pair in sentence_scores.values()
+    ]
+    french_low, french_high = bootstrap_mean_confidence_interval(
+        french_sentence_scores
+    )
+    shona_low, shona_high = bootstrap_mean_confidence_interval(
+        shona_sentence_scores
+    )
     status = (
         f"**Validated Phase 4 results** · {sample_size}-example pilot · "
         f"Dataset: `{phase2_manifest.get('dataset', 'unknown')}`"
@@ -1266,6 +1390,11 @@ def evaluation_dashboard(paths: ProjectPaths | None = None) -> tuple[str, Any]:
         f"\n\n**English → French:** {french:.4f} &nbsp; · &nbsp; "
         f"**English → Shona:** {shona:.4f}\n\n"
         f"**chrF configuration:** `{config_text}`\n\n"
+        f"**Sentence-bootstrap 95% CI:** English→French "
+        f"[{french_low:.4f}, {french_high:.4f}] · "
+        f"English→Shona [{shona_low:.4f}, {shona_high:.4f}]\n\n"
+        "_The CI uses 5,000 reproducible percentile bootstrap resamples of sentence "
+        "scores and describes this pilot sample, not a population-wide estimate._\n\n"
         "chrF measures character n-gram overlap with the reference, not semantic "
         "correctness or naturalness. Scores from this 15-example pilot are "
         "exploratory; they do not prove one language is inherently harder for AI."
@@ -1307,9 +1436,16 @@ def _save_review_callback(
     categories: list[str] | None,
     comments: str,
     paths: ProjectPaths,
+    consent: bool = False,
+    uncertain: bool = False,
+    grammatical: Any = None,
+    cultural: Any = None,
+    idiomatic: Any = None,
 ) -> str:
     if os.environ.get("SHONALENS_PUBLIC_MODE") == "1":
         return "Review saving is disabled while public sharing is enabled."
+    if not consent:
+        return "Review not saved: confirm the reviewer consent acknowledgement before saving."
     ratings = {
         "meaning_preservation": meaning,
         "missing_information": missing,
@@ -1317,12 +1453,23 @@ def _save_review_callback(
         "word_choice": word_choice,
         "naturalness": naturalness,
         "overall_quality": overall,
+        "grammatical_correctness": grammatical,
+        "cultural_appropriateness": cultural,
+        "idiomatic_expression_handling": idiomatic,
     }
     try:
         examples, _ = load_aligned_examples(paths)
         if str(sentence_id) not in {row["id"] for row in examples}:
             raise ValueError("Select an ID from the validated sample before saving.")
-        save_review(paths.review_file, sentence_id, reviewer, ratings, categories, comments)
+        save_review(
+            paths.review_file,
+            sentence_id,
+            reviewer,
+            ratings,
+            categories,
+            comments,
+            uncertain_judgments=uncertain,
+        )
     except (ValueError, FileNotFoundError, OSError) as error:
         return f"Review not saved: {error}"
     return f"Review saved separately for ID {sentence_id}."
@@ -1441,6 +1588,26 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                     outputs=[translation, translation_status],
                     api_name=False,
                 )
+                gr.Markdown("### Compare both research targets")
+                comparison_button = gr.Button("Generate Shona and French comparison")
+                with gr.Row():
+                    shona_comparison = gr.Textbox(
+                        label="English → Shona",
+                        lines=5,
+                        interactive=False,
+                    )
+                    french_comparison = gr.Textbox(
+                        label="English → French",
+                        lines=5,
+                        interactive=False,
+                    )
+                comparison_status = gr.Markdown()
+                comparison_button.click(
+                    fn=lambda text: translate_comparison_callback(text, paths),
+                    inputs=[source],
+                    outputs=[shona_comparison, french_comparison, comparison_status],
+                    api_name=False,
+                )
             with gr.Tab("Evaluation"):
                 gr.Markdown("## Reference-based evaluation")
                 gr.Markdown(
@@ -1464,8 +1631,14 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
             with gr.Tab("Human Review"):
                 gr.Markdown("## Shona human review")
                 gr.Markdown(
-                    "Select an ID, read the English source and Shona prediction, then enter your own ratings. "
-                    "All rating fields start blank and are never generated or inferred by the app."
+                    "**Reviewer instructions:** Complete this evaluation only if you are competent in the "
+                    "relevant English and Shona content. Compare meaning, omissions, additions, word choice, "
+                    "naturalness, cultural appropriateness, and the listed error categories. Use the same "
+                    "1–5 scale consistently and leave optional dimensions blank if you cannot judge them."
+                )
+                gr.Markdown(
+                    "Mark a rating as uncertain rather than guessing. Uncertainty is retained as a "
+                    "review record field and does not convert an uncertain judgment into a confirmed result."
                 )
                 ids = gr.Dropdown(
                     choices=initial_review_ids,
@@ -1500,6 +1673,26 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                 with gr.Row():
                     naturalness = gr.Dropdown(rating_options, label="Naturalness · 1 unnatural / 5 natural", value=None)
                     overall = gr.Dropdown(rating_options, label="Overall reliability · 1 low / 5 high", value=None)
+                with gr.Accordion("Optional linguistic judgments", open=False):
+                    gr.Markdown(
+                        "These fields are optional. Leave blank if you cannot judge them reliably."
+                    )
+                    with gr.Row():
+                        grammatical = gr.Dropdown(
+                            rating_options,
+                            label="Grammatical correctness · 1 poor / 5 strong",
+                            value=None,
+                        )
+                        cultural = gr.Dropdown(
+                            rating_options,
+                            label="Cultural appropriateness · 1 poor / 5 strong",
+                            value=None,
+                        )
+                        idiomatic = gr.Dropdown(
+                            rating_options,
+                            label="Idiomatic expression handling · 1 poor / 5 strong",
+                            value=None,
+                        )
                 categories = gr.CheckboxGroup(
                     choices=list(REVIEW_CATEGORIES),
                     label="Reviewer-assigned error categories",
@@ -1510,6 +1703,16 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                     max_lines=1,
                 )
                 comments = gr.Textbox(label="Explanation or comments (optional)", lines=4)
+                uncertain = gr.Checkbox(
+                    label="I am uncertain about this judgment",
+                    value=False,
+                )
+                consent = gr.Checkbox(
+                    label="I confirm that I am competent to evaluate this content and consent to "
+                          "having these ratings, categories, uncertainty markers, and comments stored "
+                          "locally as private research records.",
+                    value=False,
+                )
                 save_button = gr.Button("Save human review", variant="primary")
                 save_status = gr.Markdown()
 
@@ -1518,9 +1721,19 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                         english, prediction, reference, message = _build_review_display(
                             sentence_id or "", paths
                         )
-                        return english, prediction, reference, message, None, None, None, None, None, None, [], "", ""
+                        return (
+                            english, prediction, reference, message,
+                            None, None, None, None, None, None,
+                            None, None, None,
+                            [], "", "", False, False,
+                        )
                     except (ValueError, FileNotFoundError, OSError) as error:
-                        return "", "", "", f"Could not load selected example: {error}", None, None, None, None, None, None, [], "", ""
+                        return (
+                            "", "", "", f"Could not load selected example: {error}",
+                            None, None, None, None, None, None,
+                            None, None, None,
+                            [], "", "", False, False,
+                        )
 
                 ids.change(
                     fn=review_selection_changed,
@@ -1528,17 +1741,20 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                     outputs=[
                         review_english, review_shona, review_reference, review_status,
                         meaning, missing, added, word_choice, naturalness, overall,
-                        categories, reviewer, comments,
+                        grammatical, cultural, idiomatic,
+                        categories, reviewer, comments, uncertain, consent,
                     ],
                     api_name=False,
                 )
                 save_button.click(
-                    fn=lambda sid, person, a, b, c, d, e, f, cats, note: _save_review_callback(
-                        sid or "", person or "", a, b, c, d, e, f, cats, note or "", paths
+                    fn=lambda sid, person, a, b, c, d, e, f, gram, cult, idiom, cats, note, unsure, acknowledged: _save_review_callback(
+                        sid or "", person or "", a, b, c, d, e, f, cats, note or "", paths,
+                        acknowledged, unsure, gram, cult, idiom,
                     ),
                     inputs=[
                         ids, reviewer, meaning, missing, added, word_choice,
-                        naturalness, overall, categories, comments,
+                        naturalness, overall, grammatical, cultural, idiomatic,
+                        categories, comments, uncertain, consent,
                     ],
                     outputs=[save_status],
                     api_name=False,
@@ -1657,6 +1873,24 @@ def build_app(paths: ProjectPaths | None = None) -> Any:
                     "gated reference text private and respect attribution/access terms.\n"
                     "- **Metric:** SacreBLEU chrF with the configuration stored in Phase 4 output. "
                     "It measures character n-gram overlap, not meaning perfectly.\n"
+                    "- **Design:** Phase 2 selects the devtest sample, Phase 3 records pinned-model "
+                    "predictions, and Phase 4 validates ID alignment and reference/hypothesis integrity "
+                    "before reporting chrF. ShonaLens does not retrain or fine-tune NLLB.\n"
+                    "- **Statistics:** corpus and sentence scores are reported separately. Reproducible "
+                    "percentile bootstrapping supplies exploratory confidence intervals for the pilot "
+                    "sample; it is not a claim about all Shona or French translation.\n"
+                    "- **Human review:** reviewers may mark uncertainty, rate six required and three "
+                    "optional dimensions, and select manually judged error categories. Consent, bias, "
+                    "reviewer expertise, and sample size limit interpretation.\n"
+                    "- **Error analysis:** category counts distinguish manual reviewer labels from "
+                    "automatically generated suggestions. The app does not classify any translation "
+                    "error without a human record.\n"
+                    "- **Ethics:** generated translations may omit, add, or distort culturally sensitive "
+                    "meaning. They must not be used for medical, legal, educational, or emergency decisions "
+                    "without qualified human translation and consent-based review.\n"
+                    "- **Future work:** larger culturally reviewed samples, inter-rater reliability, "
+                    "language-expert adjudication, cross-split evaluation, and error-stratified analysis "
+                    "are proposed research directions, not reported findings.\n"
                     "- **Human review:** ratings and categories are entered by reviewers and stored "
                     "separately. The app does not fabricate judgments or represent a single reviewer as "
                     "independent expert validation.\n"

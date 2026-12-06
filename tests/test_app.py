@@ -228,6 +228,26 @@ class ShonaLensAppTests(unittest.TestCase):
         self.assertIn("synthetic model failure", status)
         self.assertIn("Translation error", status)
 
+    def test_side_by_side_translation_callback_returns_both_targets(self):
+        class FakeTranslator:
+            def translate(self, text, target):
+                return "Shona output" if target == "Shona" else "French output"
+
+        shona, french, status = app.translate_comparison_callback(
+            "  Hello  ", self.paths, translator=FakeTranslator()
+        )
+        self.assertEqual(shona, "Shona output")
+        self.assertEqual(french, "French output")
+        self.assertIn("both outputs", status)
+
+    def test_bootstrap_interval_is_reproducible_and_bounded(self):
+        first = app.bootstrap_mean_confidence_interval([1.0, 2.0, 3.0, 4.0])
+        second = app.bootstrap_mean_confidence_interval([1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(first, second)
+        self.assertLessEqual(first[0], first[1])
+        self.assertGreaterEqual(first[0], 1.0)
+        self.assertLessEqual(first[1], 4.0)
+
     def test_nllb_generation_uses_selected_target_and_deterministic_parameters(self):
         class FakeEncoding(dict):
             def __init__(self):
@@ -339,6 +359,51 @@ class ShonaLensAppTests(unittest.TestCase):
             self.assertEqual(categories, [])
             self.assertIn("hidden", status)
         self.assertFalse(self.review_path.exists())
+
+    def test_review_consent_is_required_for_private_saving(self):
+        saved = app._save_review_callback(
+            "146", "reviewer-1", 4, 1, 1, 4, 3, 4,
+            ["Word choice"], "Consent test", self.paths,
+            consent=False,
+        )
+        self.assertIn("consent", saved.lower())
+        self.assertFalse(self.review_path.exists())
+
+    def test_optional_ratings_uncertainty_and_duplicate_prevention(self):
+        ratings = {
+            "meaning_preservation": 4,
+            "missing_information": 1,
+            "added_information": 1,
+            "word_choice": 4,
+            "naturalness": 3,
+            "overall_quality": 4,
+            "grammatical_correctness": 5,
+            "cultural_appropriateness": 4,
+            "idiomatic_expression_handling": 3,
+        }
+        app.save_review(
+            self.review_path,
+            "146",
+            "reviewer-1",
+            ratings,
+            ["Idiomatic-expression error"],
+            "Uncertain example",
+            uncertain_judgments=True,
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            app.save_review(
+                self.review_path,
+                "146",
+                "reviewer-1",
+                ratings,
+                ["Idiomatic-expression error"],
+                "Uncertain example",
+                uncertain_judgments=True,
+            )
+        saved = app.load_reviews(self.review_path)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0]["uncertain_judgments"])
+        self.assertEqual(saved[0]["ratings"]["grammatical_correctness"], 5)
 
     def test_review_ratings_required_and_saved_separately(self):
         self.assertFalse(self.review_path.exists())
